@@ -12,12 +12,20 @@ function write_error {
 	write_out ERROR "$1" >&2
 }
 
-function write_status {
-	echo -n " $1..."
+function format_duration {
+	printf '%dm%02ds' $(($1 / 60)) $(($1 % 60))
 }
 
+# Stage lines are always complete, so progress reports and CI timestamps never split them
 function write_library {
-  echo -n "[$1 $2]"
+	STAGE_NAME="$1${2:+ $2}"
+	STAGE_START=$SECONDS
+}
+
+# 1: status, 2: build directory whose compiled objects the progress reporter counts (optional)
+function write_status {
+	echo "[$STAGE_NAME] $1..."
+	printf '%s\n%s\n%s\n' "$(date +%s)" "$STAGE_NAME $1" "$2" > "$PROGRESS_FILE"
 }
 
 function write_caching {
@@ -37,7 +45,39 @@ function write_install {
 	write_status "installing"
 }
 function write_done {
-	echo " done!"
+	local took=$((SECONDS - STAGE_START))
+	echo "[$STAGE_NAME] done in $(format_duration $took)"
+	STAGE_TIMINGS+=("$(format_duration $took)  $STAGE_NAME")
+	: > "$PROGRESS_FILE"
+}
+
+ERROR_PATTERN=': (fatal )?error:|^make(\[[0-9]+\])?: \*\*\*|^CMake Error|^configure: error|^ERROR'
+
+# Prints the current stage every PROGRESS_INTERVAL seconds, plus any new compiler errors
+function report_progress {
+	set +e
+	local offset=0 since label make_dir size line total
+	while sleep "${PROGRESS_INTERVAL:-60}" > /dev/null 2>&1; do
+		{ read -r since; read -r label; read -r make_dir; } < "$PROGRESS_FILE" 2> /dev/null || continue
+		line="[progress] $label $(format_duration $(($(date +%s) - since))) elapsed, $(format_duration $SECONDS) total"
+		if [ -n "$make_dir" ] && [ -f "$make_dir/Makefile" ]; then
+			total=$(grep -cE '^[^[:space:]#]+\.lo:' "$make_dir/Makefile")
+			line="$line, $(find "$make_dir" -name '*.lo' | wc -l)/$total objects"
+		fi
+		echo "$line"
+		size=$(wc -c < "$DIR/install.log")
+		if [ "$size" -gt "$offset" ]; then
+			tail -c +$((offset + 1)) "$DIR/install.log" | grep -E "$ERROR_PATTERN" | head -n 20
+			offset=$size
+		fi
+	done
+}
+
+function report_failure {
+	write_error "Failed during ${STAGE_NAME:-setup}; first errors in install.log:"
+	grep -n -m 40 -E "$ERROR_PATTERN" "$DIR/install.log" >&2 || true
+	echo "----- last 40 lines of install.log -----" >&2
+	tail -n 40 "$DIR/install.log" >&2 || true
 }
 function cant_use_cache {
 	if [ -f "$1/.compile.sh.cache" ]; then
@@ -52,6 +92,8 @@ function mark_cache {
 
 write_out "Quark" "PHP compiler for Linux, macOS and Android"
 DIR="$(pwd)"
+PROGRESS_FILE="$DIR/.compile-progress"
+STAGE_TIMINGS=()
 BASE_BUILD_DIR="$DIR/install_data"
 #libtool and autoconf have a "feature" where it looks for install.sh/install-sh in ./ ../ and ../../
 #this extra subdir makes sure that it doesn't find anything it's not supposed to be looking for.
@@ -551,10 +593,39 @@ mkdir -m 0755 "$BUILD_DIR" >> "$DIR/install.log" 2>&1
 mkdir -m 0755 -p $INSTALL_DIR >> "$DIR/install.log" 2>&1
 mkdir -m 0755 -p "$LIB_BUILD_DIR" >> "$DIR/install.log" 2>&1
 cd "$BUILD_DIR"
-set -e
-trap 'status=$?; if [ "$status" -ne 0 ]; then tail -n 60 "$DIR/install.log"; fi; exit "$status"' EXIT
 
-python3 "$SCRIPT_DIR/native.py" prepare "$BUILD_DIR/native" --jobs "$THREADS" >> "$DIR/install.log" 2>&1
+# ccache keys on the preprocessed source, flags and compiler, so stale objects cannot be reused
+if [ "${USE_CCACHE:-yes}" != "no" ] && command -v ccache > /dev/null; then
+	mkdir "$BASE_BUILD_DIR/ccache-bin"
+	for compiler in gcc g++ cc c++; do
+		ln -s "$(command -v ccache)" "$BASE_BUILD_DIR/ccache-bin/$compiler"
+	done
+	export PATH="$BASE_BUILD_DIR/ccache-bin:$PATH"
+	write_out "INFO" "Compiling through ccache ($(ccache --get-config cache_dir))"
+fi
+
+set -e
+trap 'status=$?; kill $PROGRESS_PID $NATIVE_PREPARE_PID 2> /dev/null || true; rm -f "$PROGRESS_FILE"
+	if [ "$status" -ne 0 ]; then report_failure; fi; exit "$status"' EXIT
+: > "$PROGRESS_FILE"
+report_progress &
+PROGRESS_PID=$!
+
+# Independent of everything below; runs alongside the library builds
+python3 "$SCRIPT_DIR/native.py" prepare "$BUILD_DIR/native" --jobs "$THREADS" > "$BASE_BUILD_DIR/native-prepare.log" 2>&1 &
+NATIVE_PREPARE_PID=$!
+
+function wait_native_prepare {
+	[ -n "$NATIVE_PREPARE_PID" ] || return 0
+	local status=0
+	wait "$NATIVE_PREPARE_PID" || status=$?
+	NATIVE_PREPARE_PID=""
+	cat "$BASE_BUILD_DIR/native-prepare.log" >> "$DIR/install.log"
+	if [ "$status" -ne 0 ]; then
+		write_error "Preparing native extensions failed"
+		exit "$status"
+	fi
+}
 
 #PHP
 write_library "PHP" "$PHP_VERSION"
@@ -665,6 +736,8 @@ function build_openssl {
 		no-asm \
 		no-hw \
 		no-engine \
+		no-tests \
+		no-docs \
 		$EXTRA_FLAGS >> "$DIR/install.log" 2>&1
 
 		write_compile
@@ -1070,7 +1143,8 @@ build_sqlite3
 # 3: URL to get .tar.gz from
 # 4: Name of extracted directory to move
 function get_extension_tar_gz {
-	echo -n "  $1: downloading $2..."
+	write_library "ext-$1" "$2"
+	write_download
 	download_file "$3" "php-ext-$1" | tar -zx >> "$DIR/install.log" 2>&1
 	mv "$4" "$BUILD_DIR/php/ext/$1"
 	write_done
@@ -1083,6 +1157,17 @@ function get_extension_tar_gz {
 # 5: version prefix (optional)
 function get_github_extension {
 	get_extension_tar_gz "$1" "$2" "https://github.com/$3/$4/archive/$5$2.tar.gz" "$4-$2"
+}
+
+# 1: repository URL
+# 2: full commit hash
+# 3: destination
+function git_fetch_commit {
+	git init -q "$3" &&
+		git -C "$3" fetch -q --depth 1 "$1" "$2" >> "$DIR/install.log" 2>&1 &&
+		git -C "$3" checkout -q FETCH_HEAD &&
+		test "$(git -C "$3" rev-parse HEAD)" = "$2" ||
+		{ write_error "Failed to fetch $1 at $2"; exit 1; }
 }
 
 # 1: extension name
@@ -1104,11 +1189,10 @@ get_github_extension "igbinary" "$EXT_IGBINARY_VERSION" "igbinary" "igbinary"
 
 get_github_extension "recursionguard" "$EXT_RECURSIONGUARD_VERSION" "pmmp" "ext-recursionguard"
 
-echo -n "  crypto: downloading $EXT_CRYPTO_VERSION..."
-git clone https://github.com/bukka/php-crypto.git "$BUILD_DIR/php/ext/crypto" >> "$DIR/install.log" 2>&1
-cd "$BUILD_DIR/php/ext/crypto"
-git checkout "$EXT_CRYPTO_VERSION" >> "$DIR/install.log" 2>&1
-git submodule update --init --recursive >> "$DIR/install.log" 2>&1
+write_library "ext-crypto" "$EXT_CRYPTO_VERSION"
+write_download
+git_fetch_commit https://github.com/bukka/php-crypto.git "$EXT_CRYPTO_VERSION" "$BUILD_DIR/php/ext/crypto"
+git -C "$BUILD_DIR/php/ext/crypto" submodule update --init --recursive >> "$DIR/install.log" 2>&1
 cd "$BUILD_DIR"
 write_done
 
@@ -1126,17 +1210,16 @@ get_github_extension "arraydebug" "$EXT_ARRAYDEBUG_VERSION" "pmmp" "ext-arraydeb
 
 get_github_extension "encoding" "$EXT_ENCODING_VERSION" "pmmp" "ext-encoding"
 
-echo -n "  snappy: downloading $EXT_SNAPPY_VERSION..."
+write_library "ext-snappy" "$EXT_SNAPPY_VERSION"
+write_download
 git clone --branch "$EXT_SNAPPY_VERSION" --depth 1 https://github.com/kjdev/php-ext-snappy.git "$BUILD_DIR/php/ext/snappy" >> "$DIR/install.log" 2>&1
 test "$(git -C "$BUILD_DIR/php/ext/snappy" rev-parse HEAD)" = "$EXT_SNAPPY_COMMIT"
 git -C "$BUILD_DIR/php/ext/snappy" submodule update --init --depth 1 snappy >> "$DIR/install.log" 2>&1
 write_done
 
-echo -n "  toml: downloading $EXT_TOML_VERSION..."
-git clone https://github.com/TrixNEW/ext-toml.git "$BUILD_DIR/php/ext/toml" >> "$DIR/install.log" 2>&1 &&
-	git -C "$BUILD_DIR/php/ext/toml" checkout "$EXT_TOML_COMMIT" >> "$DIR/install.log" 2>&1 &&
-	test "$(git -C "$BUILD_DIR/php/ext/toml" rev-parse HEAD)" = "$EXT_TOML_COMMIT" ||
-	{ write_error "Failed to verify ext-toml source"; exit 1; }
+write_library "ext-toml" "$EXT_TOML_VERSION"
+write_download
+git_fetch_commit https://github.com/TrixNEW/ext-toml.git "$EXT_TOML_COMMIT" "$BUILD_DIR/php/ext/toml"
 write_done
 
 cafile=""
@@ -1162,6 +1245,12 @@ else
 	write_out "INFO" "System SSL CA bundle detected as $cafile; if this is not correct, please adjust openssl.cafile in php.ini"
 
 fi
+
+# Surface native setup failures before the long PHP compile
+write_library "native extensions" "setup"
+write_status "waiting"
+wait_native_prepare
+write_done
 
 write_library "PHP" "$PHP_VERSION"
 
@@ -1296,7 +1385,7 @@ $HAVE_MYSQLI \
 --enable-toml \
 $HAVE_VALGRIND \
 $CONFIGURE_FLAGS >> "$DIR/install.log" 2>&1
-write_compile
+write_status "compiling" "$BUILD_DIR/php"
 if [ "$COMPILE_FOR_ANDROID" == "yes" ]; then
 	sed -i=".backup" 's/-export-dynamic/-all-static/g' Makefile
 fi
@@ -1398,7 +1487,7 @@ if [[ "$HAVE_XDEBUG" == "yes" ]]; then
 	"$INSTALL_DIR/bin/phpize" >> "$DIR/install.log" 2>&1
 	./configure --with-php-config="$INSTALL_DIR/bin/php-config" >> "$DIR/install.log" 2>&1
 	write_compile
-	make -j4 >> "$DIR/install.log" 2>&1
+	make -j $THREADS >> "$DIR/install.log" 2>&1
 	write_install
 	make install >> "$DIR/install.log" 2>&1
 	echo "" >> "$INSTALL_DIR/bin/php.ini" 2>&1
@@ -1416,7 +1505,10 @@ fi
 
 
 cd "$DIR"
+write_library "native extensions" "build"
+write_compile
 python3 "$SCRIPT_DIR/native.py" install "$BUILD_DIR/native" --php-source "$BUILD_DIR/php" --runtime "$INSTALL_DIR" >> "$DIR/install.log" 2>&1
+write_done
 
 if [ "$DO_CLEANUP" == "yes" ]; then
 	write_out "INFO" "Cleaning up"
@@ -1435,7 +1527,8 @@ if [ "$DO_CLEANUP" == "yes" ]; then
 fi
 
 if [ "$SEPARATE_SYMBOLS" != "no" ]; then
-	echo -n "[INFO] Separating debugging symbols into $SYMBOLS_DIR..."
+	write_library "debug symbols" "$SYMBOLS_DIR"
+	write_status "separating"
 	rm -rf "$SYMBOLS_DIR" || true 2>&1
 	mkdir -p "$SYMBOLS_DIR" || true 2>&1
 	cp -r "$INSTALL_DIR"/* "$SYMBOLS_DIR"
@@ -1451,5 +1544,7 @@ if [ "$SEPARATE_SYMBOLS" != "no" ]; then
 fi
 
 date >> "$DIR/install.log" 2>&1
+write_out "Quark" "Stage timings (total $(format_duration $SECONDS)):"
+printf '  %s\n' "${STAGE_TIMINGS[@]}"
 write_out "Quark" "PHP was installed in $INSTALL_DIR."
 write_out "Quark" "If it fails to start, attach install.log to a repository issue."
