@@ -45,7 +45,8 @@ function write_install {
 	write_status "installing"
 }
 function write_done {
-	local took=$((SECONDS - STAGE_START))
+	# SECONDS can step back by one on coarse clocks
+	local took=$((SECONDS > STAGE_START ? SECONDS - STAGE_START : 0))
 	echo "[$STAGE_NAME] done in $(format_duration $took)"
 	STAGE_TIMINGS+=("$(format_duration $took)  $STAGE_NAME")
 	: > "$PROGRESS_FILE"
