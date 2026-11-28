@@ -76,8 +76,9 @@ jobs:
           key: libs-${{ steps.cache-keys.outputs.toolchain }}-${{ steps.cache-keys.outputs.inputs }}
 
       # ccache validates every object itself, so older caches are safe to start from
-      - name: Cache compiler objects
-        uses: actions/cache@v6
+      - name: Restore compiler objects
+        id: ccache
+        uses: actions/cache/restore@v6
         with:
           path: ./.ccache
           key: ccache-${{ steps.cache-keys.outputs.toolchain }}-${{ steps.cache-keys.outputs.inputs }}
@@ -96,6 +97,7 @@ jobs:
           python3 tests/package-validation.py
 
       - name: Compile PHP
+        id: compile
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 2G
@@ -112,6 +114,15 @@ jobs:
             -l ./lib_cache \
             -z "${{ inputs.php-version-base }}"
           ccache --show-stats
+
+      # Saved even when later steps fail, so a cold compile is never paid for twice.
+      # Only after a complete compile: a partial cache under the exact key would block later saves.
+      - name: Save compiler objects
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' && steps.ccache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: ./.ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
       - name: Scrub build log
         if: failure()
