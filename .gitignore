@@ -10,3 +10,6 @@ __pycache__/
 .code-review-graph/
 .claude/
 .mcp.json
+/lib_cache/
+/.ccache/
+/.compile-progress

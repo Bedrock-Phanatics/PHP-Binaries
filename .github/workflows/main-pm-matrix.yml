@@ -52,7 +52,7 @@ jobs:
           sudo apt-get install -y \
             make autoconf automake libtool libtool-bin m4 wget \
             libc-bin gzip bzip2 xz-utils bison g++ git cmake \
-            pkg-config re2c ca-certificates file python3 patchelf
+            pkg-config re2c ca-certificates file python3 patchelf ccache
 
       - name: Cache source downloads
         uses: actions/cache@v6
@@ -61,14 +61,40 @@ jobs:
           key: ${{ runner.os }}-sources-${{ hashFiles('sources.sha256') }}
           restore-keys: ${{ runner.os }}-sources-
 
+      # Compiled objects and libraries are only valid for the exact compiler and C library
+      - name: Compute build cache keys
+        id: cache-keys
+        run: |
+          echo "toolchain=${{ runner.os }}-${{ matrix.arch }}-gcc$(gcc -dumpfullversion)-glibc$(ldd --version | awk 'NR == 1 { print $NF }')" >> "$GITHUB_OUTPUT"
+          echo "inputs=${{ hashFiles('compile.sh', 'native.py', 'versions.env', 'sources.sha256', '.github/workflows/main-pm-matrix.yml') }}" >> "$GITHUB_OUTPUT"
+
+      # Exact match only: the cached build trees are reused without rebuilding
+      - name: Cache compiled libraries
+        uses: actions/cache@v6
+        with:
+          path: ./lib_cache
+          key: libs-${{ steps.cache-keys.outputs.toolchain }}-${{ steps.cache-keys.outputs.inputs }}
+
+      # ccache validates every object itself, so older caches are safe to start from
+      - name: Cache compiler objects
+        uses: actions/cache@v6
+        with:
+          path: ./.ccache
+          key: ccache-${{ steps.cache-keys.outputs.toolchain }}-${{ steps.cache-keys.outputs.inputs }}
+          restore-keys: ccache-${{ steps.cache-keys.outputs.toolchain }}-
+
       - name: Verify build input failures
         run: |
           bash tests/build-inputs.sh
           python3 tests/package-validation.py
 
       - name: Compile PHP
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 2G
         run: |
           set -euxo pipefail
+          ccache --zero-stats
           ./compile.sh \
             -t "${{ matrix.target }}" \
             -j "$(nproc)" \
@@ -76,7 +102,21 @@ jobs:
             -g \
             -P "${{ inputs.pm-version-major }}" \
             -c ./download_cache \
+            -l ./lib_cache \
             -z "${{ inputs.php-version-base }}"
+          ccache --show-stats
+
+      - name: Scrub build log
+        if: failure()
+        run: test ! -f install.log || sed -i -E 's#(https?://)[^/@[:space:]]+@#\1***@#g' install.log
+
+      - name: Upload build log
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log-linux-${{ matrix.arch }}-php${{ inputs.php-version-base }}
+          path: install.log
+          if-no-files-found: ignore
 
       - name: Validate and package
         timeout-minutes: 10
