@@ -37,7 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # No Zig cache: it never sped up Linux builds and each saved copy is hundreds of MB
+      # Zig's cache is restored below, keyed on the pinned native sources
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.17.0
@@ -82,6 +82,13 @@ jobs:
           path: ./.ccache
           key: ccache-${{ steps.cache-keys.outputs.toolchain }}-${{ steps.cache-keys.outputs.inputs }}
           restore-keys: ccache-${{ steps.cache-keys.outputs.toolchain }}-
+
+      # Exact match only: Zig never evicts, so carrying old entries forward would grow it without bound
+      - name: Cache Zig packages and objects
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.ZIG_GLOBAL_CACHE_DIR }}
+          key: zig-${{ steps.cache-keys.outputs.toolchain }}-${{ hashFiles('native.py', 'versions.env') }}
 
       - name: Verify build input failures
         run: |
