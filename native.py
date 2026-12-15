@@ -42,6 +42,12 @@ def prepare(work, windows, jobs):
         storage = work / "ext-zigritedb"
         checkout("https://github.com/Bedrock-Phanatics/ext-zigritedb.git", VERSIONS["EXT_ZIGRITEDB_COMMIT"], storage)
         run("zig", "build", "--fetch", cwd=storage)
+        iris = work / "ext-iris"
+        iris_lib = work / "iris-zig"
+        checkout("https://github.com/Bedrock-Phanatics/ext-iris.git", VERSIONS["EXT_IRIS_COMMIT"], iris)
+        checkout("https://github.com/TrixNEW/iris-zig.git", VERSIONS["IRIS_ZIG_COMMIT"], iris_lib)
+        run("zig", "build", "--fetch", cwd=iris)
+        run("zig", "build", "--fetch", cwd=iris_lib)
     zon = (extension / "build.zig.zon").read_text()
     package = re.search(r'\.nethernet\s*=\s*\.\{.*?\.hash\s*=\s*"([^"]+)"', zon, re.S)
     if package is None:
@@ -153,13 +159,23 @@ def install(work, php_source, runtime, windows):
     subprocess.run(qmath_args, cwd=qmath, check=True)
     shutil.copy2(qmath / "modules" / qmath_name, modules / qmath_name)
     names.append(qmath_name)
-    storage = work / "ext-zigritedb"
+    linux_sources = []
+    pins = ("EXT_BEDWIRE_COMMIT", "EXT_QMATH_COMMIT", "ZIG_VERSION")
     if not windows:
-        subprocess.run(["zig", "build", "-Doptimize=ReleaseSafe", "-Dcpu=baseline", f"-Dphp-include-dir={run(config, '--include-dir')}"],
-                       cwd=storage, check=True)
+        storage = work / "ext-zigritedb"
+        iris = work / "ext-iris"
+        iris_lib = work / "iris-zig"
+        zig = ["zig", "build", "-Doptimize=ReleaseSafe", "-Dcpu=baseline"]
+        headers = f"-Dphp-include-dir={run(config, '--include-dir')}"
+        subprocess.run([*zig, headers], cwd=storage, check=True)
         shutil.copy2(storage / "zig-out/modules/zigritedb.so", modules / "zigritedb.so")
-        names.append("zigritedb.so")
-    if not windows:
+        subprocess.run(zig, cwd=iris_lib, check=True)
+        subprocess.run([*zig, "install", "test", headers, f"-Diris-prefix={iris_lib / 'zig-out'}", f"-Dphp={php}"],
+                       cwd=iris, check=True)
+        shutil.copy2(iris / "zig-out/modules/iris.so", modules / "iris.so")
+        names.extend(("zigritedb.so", "iris.so"))
+        linux_sources = [storage, iris, iris_lib]
+        pins += ("EXT_ZIGRITEDB_COMMIT", "EXT_IRIS_COMMIT", "IRIS_ZIG_COMMIT")
         for library in libraries.rglob("*.so*"):
             if library.is_file() and not library.is_symlink():
                 relative = os.path.relpath(libraries, library.parent)
@@ -169,8 +185,7 @@ def install(work, php_source, runtime, windows):
     lines = [line for line in ini.read_text().splitlines() if line not in (*(f"extension={n}" for n in names), 'extension_dir="${QUARK_PHP_EXTENSION_DIR}"')]
     ini.write_text("\n".join(lines) + "".join(f"\nextension={n}" for n in names) + "\n")
     manifest = runtime / "native-versions.txt"
-    pins = ("EXT_BEDWIRE_COMMIT", "EXT_QMATH_COMMIT", "ZIG_VERSION") if windows else ("EXT_BEDWIRE_COMMIT", "EXT_QMATH_COMMIT", "EXT_ZIGRITEDB_COMMIT", "ZIG_VERSION")
-    packages = sorted({package.name for source in ([extension, qmath] if windows else [extension, qmath, storage])
+    packages = sorted({package.name for source in [extension, qmath, *linux_sources]
                        for package in (source / "zig-pkg").iterdir() if package.is_dir()})
     manifest.write_text("\n".join(f"{key}={VERSIONS[key]}" for key in pins) + "\n" +
                         "\n".join(f"ZIG_PACKAGE={package}" for package in packages) + "\n")
@@ -180,6 +195,11 @@ def install(work, php_source, runtime, windows):
         for source in [storage, *sorted((storage / "zig-pkg").glob("zigritedb-*"))]:
             for license in source.glob("LICENSE*"):
                 shutil.copy2(license, storage_licenses / f"{source.name}-{license.name}")
+        iris_licenses = runtime / "licenses/iris"
+        iris_licenses.mkdir(parents=True, exist_ok=True)
+        for source in [iris, iris_lib, *(iris / "zig-pkg").iterdir(), *(iris_lib / "zig-pkg").iterdir()]:
+            for license in [*source.glob("LICENSE*"), *source.glob("NOTICE*")]:
+                shutil.copy2(license, iris_licenses / f"{source.name}-{license.name}")
     qmath_licenses = runtime / "licenses/qmath"
     qmath_licenses.mkdir(parents=True, exist_ok=True)
     for source in [qmath, *sorted((qmath / "zig-pkg").iterdir())]:

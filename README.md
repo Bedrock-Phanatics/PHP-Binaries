@@ -14,6 +14,8 @@ The release workflow includes `SHA256SUMS` and separate `Quark-PHP-...-symbols` 
 
 The build uses PHP 8.4 ZTS, OPcache for CLI, and qthreads as the `pmmpthread` module. JIT is disabled. LevelDB, chunkutils2, crypto, encoding, igbinary, libdeflate, morton, snappy, TOML, and the other bundled extensions remain available for Quark and plugins. `ext-bedwire` serves NetherNet through the pinned, patched libdatachannel runtime. Linux builds also ship `ext-zigritedb`, with ZigriteDB linked in, for Quark's ZigriteDB world format. Zig and extension revisions are recorded in `versions.env` and `native-versions.txt`. Quark requires ZTS even though ext-bedwire can also be built against NTS PHP.
 
+Linux builds load `ext-iris` by default and link the pinned Iris library into `iris.so`.
+
 ## Building
 
 On Linux x86_64, install the platform build tools, Python 3, patchelf and the Zig version from `versions.env`, then run:

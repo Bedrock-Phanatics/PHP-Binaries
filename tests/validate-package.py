@@ -24,7 +24,8 @@ def validate(path):
         else:
             required.add(f"{root}/openssl.cnf")
             required.add(f"{root}/bin/php.bin")
-            for module in ("bedwire.so", "qmath.so", "zigritedb.so", "opcache.so"):
+            required.update(f"{root}/licenses/iris/iris-zig-{name}" for name in ("LICENSE", "NOTICE"))
+            for module in ("bedwire.so", "qmath.so", "zigritedb.so", "iris.so", "opcache.so"):
                 if not any(name.startswith(f"{root}/lib/php/extensions/") and name.endswith(f"/{module}") for name in names):
                     raise ValueError(f"{path}: missing {module}")
             if not any(name.startswith(f"{root}/lib/libdatachannel.so.") for name in names):
@@ -38,7 +39,10 @@ def validate(path):
         manifest_name = members[f"{root}/native-versions.txt"]
         manifest = archive.read(manifest_name) if is_zip else archive.extractfile(manifest_name).read()
         versions = dict(line.split("=", 1) for line in (Path(__file__).resolve().parents[1] / "versions.env").read_text().splitlines())
-        for key in ("EXT_BEDWIRE_COMMIT", "EXT_QMATH_COMMIT", "ZIG_VERSION") if windows else ("EXT_BEDWIRE_COMMIT", "EXT_QMATH_COMMIT", "EXT_ZIGRITEDB_COMMIT", "ZIG_VERSION"):
+        pins = ("EXT_BEDWIRE_COMMIT", "EXT_QMATH_COMMIT", "ZIG_VERSION")
+        if not windows:
+            pins += ("EXT_ZIGRITEDB_COMMIT", "EXT_IRIS_COMMIT", "IRIS_ZIG_COMMIT")
+        for key in pins:
             if f"{key}={versions[key]}" not in manifest.decode().splitlines():
                 raise ValueError(f"{path}: mismatched {key}")
         for licensed in ("bedwire", "qmath") if windows else ("bedwire", "qmath", "zigritedb"):
